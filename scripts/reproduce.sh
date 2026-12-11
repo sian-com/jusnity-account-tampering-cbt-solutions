@@ -136,7 +136,7 @@ if len(dump.get("members", [])) != 4:
     fail(f"expected 4 members, got {len(dump.get('members', []))}")
 if dump.get("logs"):
     fail(f"expected no credential change history on vulnerable main, got {len(dump['logs'])} rows")
-print("REPRODUCED [3] history: 3 credential changes happened but credential_change_log has 0 rows.")
+print("REPRODUCED [3] history: 4 credential changes happened but credential_change_log has 0 rows.")
 raw = json.dumps(dump["members"], ensure_ascii=False)
 plain = [pw for pw in ("Sample-Pass-1001!", "Sample-Pass-1002!", "Sample-Pass-1003!", "Sample-Pass-1004!") if pw in raw]
 if len(plain) != 4:
