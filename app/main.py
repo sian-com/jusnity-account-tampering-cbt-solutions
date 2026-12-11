@@ -1,7 +1,8 @@
 """教材用の試験申込・受験ポータル（架空）。標準ライブラリだけで動く。
 
-このファイルは main ブランチ（脆弱構成）。実在のシステムとは無関係。
+このファイルは solution ブランチ（4層の修正済み）。実在のシステムとは無関係。
 """
+import hashlib
 import hmac
 import json
 import os
@@ -50,12 +51,34 @@ CREATE TABLE IF NOT EXISTS credential_change_log (
 """
 
 
+PBKDF2_ITERATIONS = 200_000
+MIN_PASSWORD_LENGTH = 10
+
+
+# 第4層（保存）：平文ではなくソルト付き PBKDF2 で保存する
 def store_password(plain: str) -> str:
-    return plain
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", plain.encode("utf-8"), salt, PBKDF2_ITERATIONS)
+    return f"pbkdf2_sha256${PBKDF2_ITERATIONS}${salt.hex()}${digest.hex()}"
 
 
 def check_password(stored: str, given: str) -> bool:
-    return hmac.compare_digest(stored.encode("utf-8"), given.encode("utf-8"))
+    try:
+        algo, iterations, salt_hex, digest_hex = stored.split("$")
+        if algo != "pbkdf2_sha256":
+            return False
+        digest = hashlib.pbkdf2_hmac("sha256", given.encode("utf-8"), bytes.fromhex(salt_hex), int(iterations))
+    except (ValueError, TypeError):
+        return False
+    return hmac.compare_digest(digest.hex(), digest_hex)
+
+
+# 第3層（変更履歴）：許可・拒否の両方を残す。パスワードは新旧とも記録しない
+def record_change(conn, actor, target, decision, previous_login_id, reason) -> None:
+    conn.execute(
+        "INSERT INTO credential_change_log (actor_member_id, target_member_id, decision, previous_login_id, reason) VALUES (?,?,?,?,?)",
+        (actor, target, decision, previous_login_id, reason),
+    )
 
 
 def connect() -> sqlite3.Connection:
@@ -150,31 +173,53 @@ class Handler(BaseHTTPRequestHandler):
         if actor is None:
             return self.send_json(401, {"error": "login required"})
 
-        # 画面のフォームは送ってくるが、サーバーでは確かめていない
-        _current_password = body.get("current_password")
         new_login_id = body.get("new_login_id")
         new_password = body.get("new_password")
-        if not new_login_id and not new_password:
-            return self.send_json(400, {"error": "nothing to update"})
+        current_password = body.get("current_password")
 
-        # 画面の hidden 項目 member_id をそのまま更新対象にしている
+        # 第1層（認可）：更新対象はセッションの本人だけ。別の member_id は拒否する
+        requested = body.get("member_id", actor)
         try:
-            target = int(body.get("member_id", actor))
+            requested = int(requested)
         except (TypeError, ValueError):
-            return self.send_json(400, {"error": "invalid member_id"})
+            requested = None
+        if requested != actor:
+            with DB_LOCK, connect() as conn:
+                record_change(conn, actor, requested, "denied", None, "target_not_self")
+            return self.send_json(403, {"error": "you can only change your own credentials"})
 
         with DB_LOCK, connect() as conn:
-            row = conn.execute("SELECT * FROM members WHERE member_id = ?", (target,)).fetchone()
+            row = conn.execute("SELECT * FROM members WHERE member_id = ?", (actor,)).fetchone()
             if row is None:
                 return self.send_json(404, {"error": "not found"})
-            login_id = str(new_login_id) if new_login_id else row["login_id"]
-            stored = store_password(str(new_password)) if new_password else row["password"]
-            try:
-                conn.execute("UPDATE members SET login_id = ?, password = ? WHERE member_id = ?", (login_id, stored, target))
-            except sqlite3.IntegrityError:
-                return self.send_json(409, {"error": "login_id already in use"})
-        return self.send_json(200, {"status": "updated", "member_id": target, "login_id": login_id})
 
+            # 第2層（再認証）：現在のパスワードが合わなければ変えない
+            if not isinstance(current_password, str) or not check_password(row["password"], current_password):
+                record_change(conn, actor, actor, "denied", None, "reauth_failed")
+                return self.send_json(403, {"error": "current password is incorrect"})
+
+            if not new_login_id and not new_password:
+                return self.send_json(400, {"error": "nothing to update"})
+            if new_password is not None and (not isinstance(new_password, str) or len(new_password) < MIN_PASSWORD_LENGTH):
+                return self.send_json(400, {"error": f"new_password must be at least {MIN_PASSWORD_LENGTH} characters"})
+            if new_login_id is not None and (not isinstance(new_login_id, str) or not new_login_id.strip()):
+                return self.send_json(400, {"error": "invalid new_login_id"})
+
+            login_id = new_login_id.strip() if new_login_id else row["login_id"]
+            stored = store_password(new_password) if new_password else row["password"]
+            try:
+                conn.execute("UPDATE members SET login_id = ?, password = ? WHERE member_id = ?", (login_id, stored, actor))
+            except sqlite3.IntegrityError:
+                conn.rollback()
+                return self.send_json(409, {"error": "login_id already in use"})
+            record_change(conn, actor, actor, "allowed", row["login_id"], "self_change")
+
+        # 変更後は、この端末以外のセッションを切る
+        token = self.headers.get("Authorization", "")[len("Bearer "):].strip()
+        with SESSION_LOCK:
+            for t in [t for t, m in SESSIONS.items() if m == actor and t != token]:
+                del SESSIONS[t]
+        return self.send_json(200, {"status": "updated", "member_id": actor, "login_id": login_id})
 
 def main() -> None:
     init_db()
