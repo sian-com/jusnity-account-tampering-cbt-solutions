@@ -1,0 +1,14 @@
+name: jusnity-lab-d122-main
+
+services:
+  app:
+    build: ./app
+    environment:
+      LAB_DB_PATH: /data/lab_portal.db
+    volumes:
+      - lab_data:/data
+    ports:
+      - "127.0.0.1:${LAB_PORT:-23080}:8000"
+
+volumes:
+  lab_data:
