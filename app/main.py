@@ -2,6 +2,7 @@
 
 このファイルは solution ブランチ（4層の修正済み）。実在のシステムとは無関係。
 """
+import contextlib
 import hashlib
 import hmac
 import json
@@ -9,13 +10,14 @@ import os
 import secrets
 import sqlite3
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SERVICE_ID = "jusnity-exam-portal-lab"
 DB_PATH = os.environ.get("LAB_DB_PATH", "/data/lab_portal.db")
 LISTEN_PORT = int(os.environ.get("LAB_LISTEN_PORT", "8000"))
 
-SESSIONS: dict[str, int] = {}
+SESSIONS: dict[str, tuple[int, float]] = {}
 SESSION_LOCK = threading.Lock()
 DB_LOCK = threading.Lock()
 
@@ -51,8 +53,10 @@ CREATE TABLE IF NOT EXISTS credential_change_log (
 """
 
 
-PBKDF2_ITERATIONS = 200_000
+PBKDF2_ITERATIONS = 600_000
 MIN_PASSWORD_LENGTH = 10
+MAX_BODY_BYTES = 16 * 1024
+SESSION_TTL_SECONDS = 3600
 
 
 # 第4層（保存）：平文ではなくソルト付き PBKDF2 で保存する
@@ -60,6 +64,9 @@ def store_password(plain: str) -> str:
     salt = secrets.token_bytes(16)
     digest = hashlib.pbkdf2_hmac("sha256", plain.encode("utf-8"), salt, PBKDF2_ITERATIONS)
     return f"pbkdf2_sha256${PBKDF2_ITERATIONS}${salt.hex()}${digest.hex()}"
+
+
+DUMMY_PASSWORD_HASH = store_password("dummy-timing-guard")
 
 
 def check_password(stored: str, given: str) -> bool:
@@ -81,10 +88,15 @@ def record_change(conn, actor, target, decision, previous_login_id, reason) -> N
     )
 
 
-def connect() -> sqlite3.Connection:
+@contextlib.contextmanager
+def connect():
     conn = sqlite3.connect(DB_PATH, timeout=5)
     conn.row_factory = sqlite3.Row
-    return conn
+    try:
+        with conn:
+            yield conn
+    finally:
+        conn.close()
 
 
 def init_db() -> None:
@@ -118,6 +130,11 @@ class Handler(BaseHTTPRequestHandler):
     def read_json(self):
         try:
             length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return None
+        if length < 0 or length > MAX_BODY_BYTES:
+            return None
+        try:
             data = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
         except (ValueError, UnicodeDecodeError):
             return None
@@ -127,8 +144,17 @@ class Handler(BaseHTTPRequestHandler):
         auth = self.headers.get("Authorization", "")
         if not auth.startswith("Bearer "):
             return None
+        token = auth[len("Bearer "):].strip()
+        now = time.monotonic()
         with SESSION_LOCK:
-            return SESSIONS.get(auth[len("Bearer "):].strip())
+            entry = SESSIONS.get(token)
+            if entry is None:
+                return None
+            member_id, expires_at = entry
+            if now > expires_at:
+                del SESSIONS[token]
+                return None
+            return member_id
 
     def do_GET(self):
         if self.path == "/ready":
@@ -161,11 +187,14 @@ class Handler(BaseHTTPRequestHandler):
         password = str(body.get("password") or "")
         with connect() as conn:
             row = conn.execute("SELECT member_id, password FROM members WHERE login_id = ?", (login_id,)).fetchone()
-        if row is None or not check_password(row["password"], password):
+        if row is None:
+            check_password(DUMMY_PASSWORD_HASH, password)
+            return self.send_json(401, {"error": "invalid credentials"})
+        if not check_password(row["password"], password):
             return self.send_json(401, {"error": "invalid credentials"})
         token = secrets.token_urlsafe(24)
         with SESSION_LOCK:
-            SESSIONS[token] = row["member_id"]
+            SESSIONS[token] = (row["member_id"], time.monotonic() + SESSION_TTL_SECONDS)
         return self.send_json(200, {"token": token, "member_id": row["member_id"]})
 
     def handle_credentials(self, body: dict):
@@ -217,9 +246,10 @@ class Handler(BaseHTTPRequestHandler):
         # 変更後は、この端末以外のセッションを切る
         token = self.headers.get("Authorization", "")[len("Bearer "):].strip()
         with SESSION_LOCK:
-            for t in [t for t, m in SESSIONS.items() if m == actor and t != token]:
+            for t in [t for t, (m, _exp) in SESSIONS.items() if m == actor and t != token]:
                 del SESSIONS[t]
         return self.send_json(200, {"status": "updated", "member_id": actor, "login_id": login_id})
+
 
 def main() -> None:
     init_db()

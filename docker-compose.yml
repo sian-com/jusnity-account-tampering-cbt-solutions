@@ -9,6 +9,13 @@ services:
       - lab_data:/data
     ports:
       - "127.0.0.1:${LAB_PORT:-23080}:8000"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
 
 volumes:
   lab_data:
